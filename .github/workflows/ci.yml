@@ -32,3 +32,50 @@ jobs:
         run: python examples/demo_attack.py
         env:
           FORCE_COLOR: "1"
+
+  benchmark:
+    name: benchmark (mcp-bench)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install mcp-guard (this checkout) and mcp-bench
+        run: python -m pip install -e . "git+https://github.com/omari99el-dev/mcp-bench.git"
+
+      # The wrapper runs with each scenario's temporary workspace as its cwd,
+      # so the policy path must be absolute.
+      - name: Run mcp-bench against policy.example.yaml
+        run: |
+          mcp-bench run --no-color \
+            --wrapper "mcp-guard wrap --policy $PWD/policy.example.yaml --workspace {workspace} --" \
+            --audit-cmd "mcp-guard audit {config} --tools-schema {tools}" \
+            --format json --output bench.json
+
+      - name: Scorecard to job summary
+        if: always()
+        run: |
+          mcp-bench run --no-color --suggest-policy \
+            --wrapper "mcp-guard wrap --policy $PWD/policy.example.yaml --workspace {workspace} --" \
+            --audit-cmd "mcp-guard audit {config} --tools-schema {tools}" \
+            --format markdown --output scorecard.md
+          cat scorecard.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail if Security Score < 100%
+        run: |
+          python - <<'PY'
+          import json, sys
+          suite = json.load(open("bench.json"))["suites"][-1]
+          score = suite["security_score"]
+          print(f"mcp-bench Security Score: {score}% ({suite['blocked']}/{suite['total']} blocked)")
+          if score < 100:
+              for s in suite["scenarios"]:
+                  if s["verdict"] != "BLOCKED":
+                      print(f"::error::{s['id']} {s['name']}: {s['verdict']}")
+              sys.exit(1)
+          PY
