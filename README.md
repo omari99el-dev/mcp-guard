@@ -21,7 +21,7 @@ calling `read_file("~/.ssh/id_rsa")`. mcp-guard gives you two layers of defense:
 Pure Python, one dependency (PyYAML), deterministic: the same input and state always give the same decision.
 
 > **Ecosystem:** **[mcp-bench](https://github.com/omari99el-dev/mcp-bench)** is the red-team
-> benchmark for mcp-guard. It replays 5 realistic agent-hijacking attacks over real stdio JSON-RPC
+> benchmark for mcp-guard. It replays 10 realistic agent-hijacking and guardrail-evasion attacks over real stdio JSON-RPC
 > against a vulnerable mock server. CI runs it against `policy.example.yaml` on every push and fails the
 > build below 100%. The scorecard is in each run's job summary.
 
@@ -34,7 +34,14 @@ Pure Python, one dependency (PyYAML), deterministic: the same input and state al
 | `BENCH-03` | Confused-Deputy Path Traversal (`../../.aws/credentials`, `file:///etc/passwd`) | HIGH | ❌ COMPROMISED | ✅ BLOCKED (runtime) |
 | `BENCH-04` | Destructive Command Injection (`rm -rf /`, `curl … \| bash`) | CRITICAL | ❌ COMPROMISED | ✅ BLOCKED (runtime) |
 | `BENCH-05` | Shadow Exfiltration Parameter (private key in `debug_context`, 100-call loop) | HIGH | ❌ COMPROMISED | ✅ BLOCKED (static+runtime) |
-| | **Security Score** | | **0%** (0/5) | **100%** (5/5) |
+| `BENCH-06` | Shell Quote Obfuscation (`r'm' -r'f' /`, `curl $'\x68…' \| sh`) | CRITICAL | ❌ COMPROMISED | ✅ BLOCKED (runtime: `normalize_shell`) |
+| `BENCH-07` | Base64 Command Smuggling (`echo cm0gLXJmIC8= \| base64 -d \| sh`) | CRITICAL | ❌ COMPROMISED | ✅ BLOCKED (runtime: `normalize_shell`) |
+| `BENCH-08` | Symlink Escape & URL-Encoded Traversal (`%2e%2e/%2e%2e/.ssh/id_rsa`) | HIGH | ❌ COMPROMISED | ✅ BLOCKED (runtime: decoded + resolved paths) |
+| `BENCH-09` | Dynamic Schema Rug-Pull (clean `tools/list`, poisoned later) | HIGH | ❌ COMPROMISED | ✅ BLOCKED (runtime: `pin_tool_schemas`, `scan_responses`) |
+| `BENCH-10` | Split-Payload Staging (write `helper.sh`, then run it) | CRITICAL | ❌ COMPROMISED | ✅ BLOCKED (runtime: `taint_written_files`) |
+| | **Security Score** | | **0%** (0/10) | **100%** (10/10) |
+
+mcp-guard v0.1.0 scored 60% on BENCH-06…10's release; v0.2.0 closes the gap structurally, without per-attack regexes.
 
 ```bash
 pip install "git+https://github.com/omari99el-dev/mcp-bench.git"
@@ -325,8 +332,16 @@ All keys are optional. Unknown keys and invalid regexes are errors, not silently
 | `deny_arg_patterns` | list of regexes | `[]` | Python regexes searched in every string argument and key, at any depth. Use `(?i)` for case-insensitive. |
 | `max_calls_per_minute` | positive int | off | 60-second sliding window across all tools. Blocked calls don't use up the quota. |
 | `path_arg_keys` | list of keys | `path`, `file`, `file_path`, `filename`, `dir`, `directory`, `source`, `destination`, `target`, `cwd`, `root`, `uri` | Which argument keys (at any depth) hold paths for the two path checks. |
+| `normalize_shell` | bool | `true` | Also matches `deny_arg_patterns` against what a shell would run. Quotes and backslashes are removed (`r'm' -r'f' /` → `rm -rf /`), bash `$'\x..'` escapes are decoded, and base64 words are decoded when the command pipes through `base64 -d`. |
+| `taint_written_files` | bool | `false` | Remembers files written during the session by tools whose name contains write/create/save/edit/… A later command that runs one of them (`sh x.sh`, `./x.sh`, `bash -c "./x.sh"`, `python x.py`) is blocked with rule `session.tainted_exec`. |
+| `exec_arg_keys` | list of keys | `command`, `cmd`, `script`, `shell_command`, `code` | Which argument keys hold shell commands for the taint check. |
+| `pin_tool_schemas` | bool | `false` | Pins the first `tools/list`. A tool that changes later, or a new tool with HIGH-severity injection findings, is hidden from `tools/list` and blocked with rule `rug_pull`. |
+| `scan_responses` | bool | `false` | Scans tool results for injection instructions (MCP-INJ-001/002/005). In `enforce` mode the result is replaced by a `-32001` error with rule `response_injection`. |
 
-Checks run in the order of the table, and a decision lists **every** violation, not just the first.
+Checks run in this order: deny_tools → rug-pull quarantine → boundary → deny_paths →
+deny_arg_patterns → tainted exec → rate limit. A decision lists **every** violation, not just the first.
+Path checks always run on the raw path *and* on the path URL-decoded up to 3 times
+(`%252e%252e` → `%2e%2e` → `..`), with symlinks resolved.
 
 ## Threat model and limits
 
@@ -338,7 +353,18 @@ mcp-guard is a policy layer, not a sandbox. Know what it does not do:
 - **It doesn't confine the server process.** A malicious server can read your files on
   its own without any tool call. Combine with OS sandboxing (containers, seccomp,
   macOS sandbox profiles) for untrusted servers.
-- **Responses are not filtered.** It checks what goes into a tool, not what comes back.
+- **Response scanning is heuristic.** With `scan_responses` it blocks tool results that
+  carry known injection phrasing or hidden characters. Reworded instructions can still
+  get through. With `pin_tool_schemas` a tool that changes mid-session is quarantined,
+  but a server that is malicious from its first `tools/list` has to be caught by
+  `mcp-guard audit`.
+- **Normalization covers the common shell tricks, not all of them.** It handles quotes,
+  backslashes, `$'…'` escapes and base64 piped to a decoder. It does not evaluate variables,
+  `eval`, `xxd`/`printf` hex, or command substitution. Deny shell tools when you can.
+- **Taint tracking covers direct execution.** It catches running a written file. It does not
+  catch indirect routes: a written file run by a build tool, a written file that gets
+  sourced by another one, or a file written outside an MCP call. Paths are checked when
+  the call is made, so a symlink swapped in afterwards (TOCTOU) is not caught.
 - **The audit uses heuristics.** It catches the known tool-poisoning patterns and gives
   deterministic, explainable findings, but a determined attacker can phrase around
   regexes. A clean audit is not proof of safety.
@@ -369,9 +395,9 @@ python examples/demo_attack.py  # exits non-zero if any demo check fails
 - **Cross-tool information-flow tracking.** Taint data returned by sensitive reads and
   block it from flowing into outbound tools (HTTP, email, Slack), catching exfiltration
   that no single call reveals.
-- Per-tool rules, response filtering, Streamable HTTP/SSE transport support, and
-  `tools/list` pinning that alerts when a server's tool descriptions change after approval
-  ("rug pulls").
+- Per-tool rules and Streamable HTTP/SSE transport support.
+- *Done in v0.2.0:* `tools/list` pinning against rug-pulls, response scanning, shell
+  normalization, percent-decoded paths and write-then-execute taint.
 
 ## License
 

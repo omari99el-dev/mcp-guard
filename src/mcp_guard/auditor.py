@@ -21,7 +21,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path, PureWindowsPath
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 from urllib.parse import urlparse
 
 
@@ -870,6 +870,34 @@ def _decode_tag_chars(text: str) -> str:
 
 def _strip_invisible(text: str) -> str:
     return "".join(c for c in text if unicodedata.category(c) != "Cf")
+
+
+def scan_text(text: str, rules: Iterable[str] | None = None) -> list[tuple[str, str]]:
+    """Injection findings in free text, as (rule id, snippet) pairs.
+
+    Uses the same patterns as the tool-metadata audit (MCP-INJ-*), on the
+    NFKC-normalized text with invisible characters removed plus any text hidden
+    in Unicode tag characters. MCP-INJ-005 is reported for invisible characters.
+    Used by the proxy to scan tool results at runtime.
+    """
+    wanted = set(rules) if rules is not None else None
+    hits: list[tuple[str, str]] = []
+    invisible = _invisible_chars(text)
+    if invisible and (wanted is None or "MCP-INJ-005" in wanted):
+        hits.append(("MCP-INJ-005", f"{len(invisible)} invisible characters"))
+    normalized = unicodedata.normalize("NFKC", _strip_invisible(text))
+    smuggled = _decode_tag_chars(text)
+    if smuggled:
+        normalized += "\n" + smuggled
+    for rule_id, patterns in _INJ_PATTERNS.items():
+        if wanted is not None and rule_id not in wanted:
+            continue
+        for pattern in patterns:
+            m = pattern.search(normalized)
+            if m:
+                hits.append((rule_id, _snippet(normalized, m)))
+                break
+    return hits
 
 
 def _tool_texts(tool: dict[str, Any]) -> Iterator[tuple[str, str]]:

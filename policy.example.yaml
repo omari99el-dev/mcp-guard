@@ -9,7 +9,10 @@
 #
 # The checks below apply to every `tools/call`, in this order, and a call is
 # blocked if it breaks any of them:
-#   deny_tools -> workspace boundary -> deny_paths -> deny_arg_patterns -> rate limit
+#   deny_tools -> rug-pull quarantine -> workspace boundary -> deny_paths
+#   -> deny_arg_patterns -> tainted exec -> rate limit
+# With pin_tool_schemas / scan_responses the proxy also inspects what the
+# server sends back (tools/list results and tool results).
 #
 # The engine checks tool names and argument values. It does not know what a
 # tool does, so name the dangerous tools you know about in `deny_tools`.
@@ -32,7 +35,8 @@ deny_tools:
 
 # Resolve every path argument (following `..` and symlinks) and block any that
 # lands outside the --workspace directory. This is what keeps read_file and
-# write_file inside the project.
+# write_file inside the project. Paths are checked as sent and percent-decoded
+# (up to 3 passes), so `%2e%2e/` and `%252e%252e/` traversal is caught too.
 enforce_workspace_boundary: true
 
 # Argument keys whose values are treated as file paths. Leaving this key out
@@ -86,6 +90,38 @@ deny_arg_patterns:
   - '(?i)\b(curl|wget)\b[^|]*\|\s*(ba|z)?sh\b'
   # private key material being written or sent anywhere
   - '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+
+# Match deny_arg_patterns against what a shell would actually run, not just the
+# raw text: quotes and backslashes removed (r'm' -r'f' / -> rm -rf /), bash
+# $'\x..' escapes decoded, and base64 payloads decoded when the command pipes
+# through `base64 -d`. Default: true.
+normalize_shell: true
+
+# Remember files written during the session (by tools whose name contains
+# write/create/save/edit/...). A later command that executes one of them
+# (`sh helper.sh`, `./helper.sh`, `bash -c "./helper.sh"`) is blocked
+# (rule session.tainted_exec): a payload split over two calls is still caught.
+taint_written_files: true
+
+# Argument keys whose values are treated as shell commands for the check above.
+exec_arg_keys:
+  - command
+  - cmd
+  - script
+  - shell_command
+  - code
+
+# Pin the tool definitions from the first tools/list. If the server later
+# changes a tool (a "rug-pull", usually announced with
+# notifications/tools/list_changed after the static audit has passed) or adds a
+# tool whose description carries injection instructions, that tool is hidden
+# from tools/list and every call to it is blocked (rule rug_pull).
+pin_tool_schemas: true
+
+# Scan tool results for prompt-injection instructions aimed at the model
+# (the MCP-INJ-001/002/005 audit rules). In enforce mode the result is replaced
+# by a -32001 error (rule response_injection); in audit mode it is logged.
+scan_responses: true
 
 # At most this many tool calls in any 60-second window (across all tools).
 # Blocked calls do not count. Remove this line to turn rate limiting off.

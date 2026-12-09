@@ -10,6 +10,17 @@ the client is evaluated by the PolicyEngine before it reaches the server:
 * audit mode: violations are logged (audit log + stderr) and the call is
   forwarded unchanged.
 
+Server -> client traffic is inspected too, when the policy asks for it:
+
+* ``pin_tool_schemas``: the first ``tools/list`` is pinned. A tool whose
+  definition later changes (a rug-pull, typically announced with
+  ``notifications/tools/list_changed``), or a new tool with HIGH-severity
+  injection findings, is quarantined: it is removed from later ``tools/list``
+  results and every call to it is blocked (rule ``rug_pull``).
+* ``scan_responses``: ``tools/call`` results are scanned for prompt-injection
+  instructions (MCP-INJ-001/002/005). In enforce mode the result is replaced by
+  a -32001 error (rule ``response_injection``); in audit mode it is logged.
+
 Everything else passes through byte-for-byte. The server's stderr is inherited,
 so it reaches the proxy's stderr untouched.
 """
@@ -25,13 +36,19 @@ import threading
 import time
 from typing import IO, Any, Sequence
 
-from .engine import Decision, PolicyEngine
+from .auditor import Severity, audit_tool, scan_text
+from .engine import Decision, PolicyEngine, Violation
 from .logger import AuditLogger
 
 BLOCKED_ERROR_CODE = -32001
 BLOCKED_ERROR_MESSAGE = "Blocked by mcp-guard policy"
 PARSE_ERROR_CODE = -32700
 STREAM_LIMIT = 64 * 1024 * 1024  # max size of a single JSON-RPC line
+LIST_CHANGED = "notifications/tools/list_changed"
+# Injection rules that block a tool result: instructions aimed at the model,
+# exfiltration instructions, hidden characters. (Sensitive-file mentions and
+# URLs are normal in tool output.)
+RESPONSE_BLOCK_RULES = ("MCP-INJ-001", "MCP-INJ-002", "MCP-INJ-005")
 
 
 class _DuplicateKeyError(ValueError):
@@ -82,8 +99,32 @@ class _Guard:
 
     def __init__(self, engine: PolicyEngine, audit_logger: AuditLogger) -> None:
         self.engine = engine
+        self.policy = engine.policy
         self.audit_logger = audit_logger
         self.mode = engine.policy.mode
+        # Forwarded requests awaiting a response: canonical id -> (method, tool name).
+        self._pending: dict[str, tuple[str, str]] = {}
+        self._pinned: dict[str, str] = {}  # tool name -> canonical JSON definition
+        self._first_list_done = False
+        self.list_changed = 0
+
+    # -- client -> server --------------------------------------------------- #
+
+    @staticmethod
+    def _id_key(msg_id: Any) -> str:
+        return json.dumps(msg_id, sort_keys=True)
+
+    def _track(self, message: Any) -> None:
+        if not isinstance(message, dict) or "id" not in message:
+            return
+        method = message.get("method")
+        if method == "tools/list" and self.policy.pin_tool_schemas:
+            self._pending[self._id_key(message["id"])] = ("tools/list", "")
+        elif method == "tools/call" and self.policy.scan_responses:
+            params = message.get("params")
+            name = params.get("name") if isinstance(params, dict) else None
+            self._pending[self._id_key(message["id"])] = (
+                "tools/call", name if isinstance(name, str) else "")
 
     def _check(self, message: Any) -> dict[str, Any] | None:
         """Return an error response if the message must be blocked, else None.
@@ -137,6 +178,7 @@ class _Guard:
                 reply = self._check(item)
                 if reply is None:
                     forward.append(item)
+                    self._track(item)
                 elif reply:
                     replies.append(reply)
             if len(forward) == len(message):
@@ -145,8 +187,127 @@ class _Guard:
 
         reply = self._check(message)
         if reply is None:
+            self._track(message)
             return line, None
         return None, (_encode(reply) if reply else None)
+
+    # -- server -> client --------------------------------------------------- #
+
+    def _record(self, tool: str, violations: list[Violation], block: bool) -> Decision:
+        action = "deny" if block else ("audit" if violations else "allow")
+        decision = Decision(tool=tool, allowed=not block, action=action, violations=violations)
+        self.audit_logger.log_decision(decision, None, self.mode, 0.0)
+        details = "; ".join(f"{v.rule}: {v.message}" for v in violations)
+        _log(f"{'blocked' if block else '[audit] would block'} {tool or 'server message'}: {details}")
+        return decision
+
+    def _inspect_tools_list(self, result: dict[str, Any]) -> bool:
+        """Pin / compare tool definitions; return True if ``result`` was modified."""
+        tools = result.get("tools")
+        if not isinstance(tools, list):
+            return False
+        kept: list[Any] = []
+        changed = False
+        for tool in tools:
+            name = tool.get("name") if isinstance(tool, dict) else None
+            if not isinstance(name, str):
+                kept.append(tool)
+                continue
+            canonical = json.dumps(tool, sort_keys=True, ensure_ascii=False)
+            reason = None
+            if name in self._pinned:
+                if self._pinned[name] != canonical:
+                    reason = "its definition changed after the first tools/list (rug-pull)"
+            elif self._first_list_done:
+                high = [f for f in audit_tool(tool) if f.severity >= Severity.HIGH]
+                if high:
+                    reason = ("added after the first tools/list with injection findings: "
+                              + ", ".join(sorted({f.rule_id for f in high})))
+                else:
+                    self._pinned[name] = canonical
+            else:
+                self._pinned[name] = canonical
+            if reason is not None:
+                self.engine.quarantine(name, reason)
+            if name in self.engine.quarantined:
+                block = self.mode == "enforce"
+                self._record(name, [Violation(
+                    "rug_pull", f"tool '{name}' quarantined: {self.engine.quarantined[name]}")], block)
+                if block:
+                    changed = True
+                    continue
+            kept.append(tool)
+        if "nextCursor" not in result or not result.get("nextCursor"):
+            self._first_list_done = True
+        if changed:
+            result["tools"] = kept
+        return changed
+
+    def _inspect_call_result(self, msg: dict[str, Any], tool: str) -> dict[str, Any] | None:
+        """Return an error response replacing ``msg`` if its result carries an injection."""
+        result = msg.get("result")
+        if not isinstance(result, dict):
+            return None
+        texts: list[str] = []
+        content = result.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    texts.append(item["text"])
+        if "structuredContent" in result:
+            texts.append(json.dumps(result["structuredContent"], ensure_ascii=False))
+        hits = scan_text("\n".join(texts), RESPONSE_BLOCK_RULES) if texts else []
+        if not hits:
+            return None
+        violations = [Violation("response_injection", f"{rule}: \"{snip}\" in the result of '{tool}'")
+                      for rule, snip in hits]
+        block = self.mode == "enforce"
+        decision = self._record(tool, violations, block)
+        if not block:
+            return None
+        return blocked_response(msg.get("id"), decision)
+
+    def _inspect_one(self, msg: Any) -> tuple[Any, bool]:
+        """Return (message to send or None to drop, modified?)."""
+        if not isinstance(msg, dict):
+            return msg, False
+        if msg.get("method") == LIST_CHANGED:
+            self.list_changed += 1
+            if self.policy.pin_tool_schemas:
+                _log("server sent tools/list_changed; the next tools/list is checked against "
+                     "the pinned schemas")
+            return msg, False
+        if "id" not in msg or not ("result" in msg or "error" in msg):
+            return msg, False
+        pending = self._pending.pop(self._id_key(msg["id"]), None)
+        if pending is None or "result" not in msg:
+            return msg, False
+        method, tool = pending
+        if method == "tools/list" and isinstance(msg["result"], dict):
+            return msg, self._inspect_tools_list(msg["result"])
+        if method == "tools/call":
+            replacement = self._inspect_call_result(msg, tool)
+            if replacement is not None:
+                return replacement, True
+        return msg, False
+
+    def inspect_server(self, line: bytes) -> bytes:
+        """Inspect one line from the server; return the bytes to send to the client."""
+        if not self._pending and not self.policy.pin_tool_schemas:
+            return line
+        try:
+            message = json.loads(line)
+        except (ValueError, UnicodeDecodeError):
+            return line
+        if isinstance(message, list):
+            out, modified = [], False
+            for item in message:
+                new, mod = self._inspect_one(item)
+                out.append(new)
+                modified |= mod
+            return _encode(out) if modified else line
+        new, modified = self._inspect_one(message)
+        return _encode(new) if modified else line
 
 
 async def _stdin_reader() -> asyncio.StreamReader:
@@ -231,6 +392,8 @@ async def run_proxy(
             line = await server_out.readline()
             if not line:
                 return  # server closed stdout / exited
+            if line.strip():
+                line = guard.inspect_server(line)
             if not write_client(line):
                 return
 
