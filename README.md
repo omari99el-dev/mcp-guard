@@ -1,6 +1,6 @@
 # mcp-guard
 
-[![CI](https://github.com/OWNER/mcp-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/mcp-guard/actions/workflows/ci.yml)
+[![CI](https://github.com/omari99el-dev/mcp-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/omari99el-dev/mcp-guard/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
@@ -44,7 +44,7 @@ request's `id`. In `audit` mode violations are logged and the call goes through.
 ## 30-second quickstart
 
 ```bash
-git clone https://github.com/OWNER/mcp-guard.git && cd mcp-guard
+git clone https://github.com/omari99el-dev/mcp-guard.git && cd mcp-guard
 python -m venv .venv && . .venv/bin/activate
 pip install -e .
 
@@ -60,7 +60,7 @@ mcp-guard wrap --policy policy.yaml --workspace . --audit-log mcp-guard-audit.js
     -- npx -y @modelcontextprotocol/server-filesystem@2.4.2 .
 ```
 
-Or install it straight from GitHub: `pip install "git+https://github.com/OWNER/mcp-guard.git"`.
+Or install it straight from GitHub: `pip install "git+https://github.com/omari99el-dev/mcp-guard.git"`.
 
 <details>
 <summary>What the demo shows</summary>
@@ -204,7 +204,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install "git+https://github.com/OWNER/mcp-guard.git"
+      - run: pip install "git+https://github.com/omari99el-dev/mcp-guard.git"
       - name: Audit MCP configs
         run: |
           status=0
