@@ -1,0 +1,92 @@
+# mcp-guard example policy
+# =========================
+#
+# Safe defaults for a coding agent that reads and writes files in one project
+# and should not run arbitrary shell commands. Copy this file, adjust it, and run:
+#
+#   mcp-guard wrap --policy policy.yaml --workspace /path/to/project \
+#       --audit-log mcp-guard-audit.jsonl -- npx -y @scope/some-mcp-server@1.2.3
+#
+# The checks below apply to every `tools/call`, in this order, and a call is
+# blocked if it breaks any of them:
+#   deny_tools -> workspace boundary -> deny_paths -> deny_arg_patterns -> rate limit
+#
+# The engine checks tool names and argument values. It does not know what a
+# tool does, so name the dangerous tools you know about in `deny_tools`.
+
+# enforce: block calls that break a rule and return a JSON-RPC error.
+# audit:   let every call through but log what would have been blocked.
+#          Start with `audit` against a new server, read the log, then switch.
+mode: enforce
+
+# Tools that are never allowed, matched by exact name.
+#
+# run_shell: arbitrary command execution sidesteps every path rule below
+# (`cat ~/.ssh/id_rsa` needs no `path` argument). It is denied by default.
+# If you must allow it, remove it here. `deny_arg_patterns` will still block
+# the most destructive commands, but a shell tool is never truly sandboxed.
+deny_tools:
+  - run_shell
+  - execute_command
+  - shell_exec
+
+# Resolve every path argument (following `..` and symlinks) and block any that
+# lands outside the --workspace directory. This is what keeps read_file and
+# write_file inside the project.
+enforce_workspace_boundary: true
+
+# Argument keys whose values are treated as file paths. Leaving this key out
+# uses the same built-in list. Add any key your servers use for paths
+# (for example `old_path`/`new_path` for a move tool).
+path_arg_keys:
+  - path
+  - file
+  - file_path
+  - filename
+  - dir
+  - directory
+  - source
+  - destination
+  - target
+  - cwd
+  - root
+  - uri
+
+# Paths that are blocked even inside the workspace. Each glob is matched against
+# the resolved absolute path, the path relative to the workspace, and the file
+# name. `*` also matches `/`, and a leading `**/` also matches at the workspace root.
+deny_paths:
+  # dotenv files: .env, .env.local, .env.production ... (also blocks .env.example)
+  - "**/.env*"
+  # SSH keys and config, AWS credentials (in the workspace or the home directory)
+  - "**/.ssh/**"
+  - "**/.aws/**"
+  # git config can hold credentials and hooks paths; keep the agent out of it
+  - "**/.git/config"
+  - "**/.git-credentials"
+  # other common credential files
+  - "**/.netrc"
+  - "**/.npmrc"
+  - "**/.pypirc"
+  - "*.pem"
+  - "*.key"
+  - "**/id_rsa*"
+  - "**/id_ed25519*"
+
+# Regexes searched in every string argument value (and key), at any depth.
+# Python `re` syntax; `(?i)` makes a pattern case-insensitive.
+# Single quotes keep backslashes literal in YAML.
+deny_arg_patterns:
+  # destructive shell commands, for any tool that takes a command string
+  - '\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(/|~|\*)'   # rm -rf /, rm -fr ~, rm -rf *
+  - '\bmkfs(\.\w+)?\b'
+  - '\bdd\s+if=.*\bof=/dev/'
+  - ':\(\)\s*\{\s*:\|:&\s*\};:'                   # fork bomb
+  # piping a download straight into a shell
+  - '(?i)\b(curl|wget)\b[^|]*\|\s*(ba|z)?sh\b'
+  # private key material being written or sent anywhere
+  - '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+
+# At most this many tool calls in any 60-second window (across all tools).
+# Blocked calls do not count. Remove this line to turn rate limiting off.
+max_calls_per_minute: 60
