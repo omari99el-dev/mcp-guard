@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.1] - 2026-12-09
 
 ### Fixed
 - `mcp-guard wrap` sometimes exited 255 instead of the server's own exit code
@@ -91,5 +91,6 @@ First release: two layers of defense for MCP servers.
 - `examples/demo_attack.py`: an end-to-end tool-poisoning demo in a sandbox.
 - Tested on Python 3.10, 3.11 and 3.12 (Linux).
 
+[0.2.1]: https://github.com/omari99el-dev/mcp-guard/releases/tag/v0.2.1
 [0.2.0]: https://github.com/omari99el-dev/mcp-guard/releases/tag/v0.2.0
 [0.1.0]: https://github.com/omari99el-dev/mcp-guard/releases/tag/v0.1.0
