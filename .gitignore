@@ -3,3 +3,6 @@ __pycache__/
 *.egg-info/
 *.jsonl
 .pytest_cache/
+dist/
+build/
+release-notes.md
