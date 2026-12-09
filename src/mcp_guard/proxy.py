@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import signal
 import sys
 import threading
@@ -435,14 +436,29 @@ async def run_proxy(
     return proc.returncode if proc.returncode is not None else 1
 
 
+def _signal(proc: asyncio.subprocess.Process, sig: int) -> None:
+    """Send ``sig`` to the server without reaping it.
+
+    ``Process.terminate()`` / ``kill()`` go through ``Popen.send_signal()``,
+    which calls ``poll()`` first (bpo-38630). Its ``waitpid(WNOHANG)`` can reap
+    a server that has just exited before asyncio's child watcher does; the
+    watcher then gets ECHILD and reports returncode 255 instead of the server's
+    real exit code. ``os.kill`` leaves reaping to the watcher. A server that
+    already exited is a zombie until the watcher reaps it, so its pid is not
+    reused; the remaining window (between the watcher's reap and asyncio
+    setting ``returncode``) is a few microseconds on the event loop.
+    """
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(proc.pid, sig)
+
+
 async def _terminate(proc: asyncio.subprocess.Process, timeout: float) -> None:
     if proc.returncode is not None:
         return
-    with contextlib.suppress(ProcessLookupError):
-        proc.terminate()
+    _signal(proc, signal.SIGTERM)
     try:
         await asyncio.wait_for(proc.wait(), timeout)
     except asyncio.TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
+        _signal(proc, signal.SIGKILL)
         await proc.wait()

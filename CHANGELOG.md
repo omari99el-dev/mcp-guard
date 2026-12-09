@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- `mcp-guard wrap` sometimes exited 255 instead of the server's own exit code
+  when the server crashed while the client was still connected. Asyncio logged
+  `Unknown child process pid …` when this happened. The proxy stopped the server
+  with `Process.terminate()`, and on Python < 3.12 that calls `Popen.poll()`
+  first. `poll()` could collect the exited server's status before asyncio's
+  child watcher did, so the watcher fell back to 255. Signals are now sent with
+  `os.kill`, which leaves collecting the exit status to the watcher. New
+  regression test: `tests/test_terminate.py`.
+
 ## [0.2.0] - 2026-12-09
 
 Structural defenses: mcp-guard now looks at what the shell, the filesystem, the
