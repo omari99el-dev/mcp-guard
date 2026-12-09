@@ -88,13 +88,13 @@ RULES: dict[str, tuple[Severity, str, str]] = {
     "MCP-PIN-001": (
         Severity.MEDIUM,
         "Unpinned npm package execution",
-        "Pin an exact version (e.g. \"@modelcontextprotocol/server-filesystem@2025.8.21\") so "
+        "Pin an exact version (e.g. \"@scope/mcp-server@1.4.2\" instead of \"@scope/mcp-server\") so "
         "a compromised or hijacked release is not pulled in automatically.",
     ),
     "MCP-PIN-002": (
         Severity.MEDIUM,
         "Unpinned Python package execution",
-        "Pin an exact version (e.g. \"mcp-server-fetch==2025.4.7\" or \"--from pkg==1.2.3\") so "
+        "Pin an exact version (e.g. \"mcp-server-x==1.4.2\" or \"--from mcp-server-x==1.4.2\") so "
         "a compromised release is not pulled in automatically.",
     ),
     "MCP-TLS-001": (
